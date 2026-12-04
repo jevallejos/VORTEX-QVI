@@ -37,12 +37,25 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 GIB_BYTES = 1024**3
 DEFAULT_MIN_FREE_DISK_GIB = 3.0
 DEFAULT_MAX_TREATMENTS = 6
+DEFAULT_BBO_QTY_THROTTLE_MS = 250
 DISK_CHECK_INTERVAL_SEC = 15.0
+
+REALTIME_MARKET_KINDS = frozenset(
+    {
+        "l2_snapshot",
+        "l2_delta",
+        "trade",
+        "liquidation",
+        "binance_book_ticker",
+        "binance_agg_trade",
+    }
+)
 
 BYBIT_REST_BASE = "https://api.bybit.com"
 BYBIT_WS_URL = "wss://stream.bybit.com/v5/public/linear"
 BINANCE_EXCHANGE_INFO_URL = "https://fapi.binance.com/fapi/v1/exchangeInfo"
-BINANCE_WS_BASE = "wss://fstream.binance.com/stream?streams="
+BINANCE_WS_PUBLIC_BASE = "wss://fstream.binance.com/public/stream?streams="
+BINANCE_WS_MARKET_BASE = "wss://fstream.binance.com/market/stream?streams="
 
 
 def get_free_disk_gib(path: Path) -> float:
@@ -604,6 +617,7 @@ class EpisodeRecorder:
         symbols_meta: list[dict[str, Any]],
         is_smoke: bool = False,
         min_free_disk_gib: float = DEFAULT_MIN_FREE_DISK_GIB,
+        bbo_qty_throttle_ms: int = DEFAULT_BBO_QTY_THROTTLE_MS,
     ) -> None:
         self.episode_dir = out_dir / episode_id
         self.episode_dir.mkdir(parents=True, exist_ok=True)
@@ -618,6 +632,7 @@ class EpisodeRecorder:
         self.symbols_meta = symbols_meta
         self.is_smoke = is_smoke
         self.min_free_disk_gib = min_free_disk_gib
+        self.bbo_qty_throttle_ms = max(0, bbo_qty_throttle_ms)
         self.aborted_low_disk = False
         self._last_disk_check_mono = time.monotonic()
 
@@ -629,6 +644,7 @@ class EpisodeRecorder:
         }
         self.mark_before_settle: dict[str, tuple[int, int]] = {}
         self.mark_after_settle: dict[str, tuple[int, int]] = {}
+        self._last_bbo_state: dict[str, tuple[int, int, int]] = {}
 
         self.last_recv_ns = 0
         self.event_count = 0
@@ -666,7 +682,7 @@ class EpisodeRecorder:
         if self._gz_file is None or self.aborted_low_disk:
             return
         recv_ns = self._next_recv_ns()
-        if exch_ms > 0:
+        if exch_ms > 0 and kind in REALTIME_MARKET_KINDS:
             skew_ms = abs((recv_ns // 1_000_000) - exch_ms)
             if skew_ms > self.max_clock_skew_ms:
                 self.max_clock_skew_ms = skew_ms
@@ -801,10 +817,24 @@ class EpisodeRecorder:
         exch_ms = int(data.get("T") or data.get("E") or 0)
 
         if channel == "bookTicker":
+            bid_price_e8 = decimal_str_to_e8(data["b"])
+            ask_price_e8 = decimal_str_to_e8(data["a"])
+            if self.bbo_qty_throttle_ms > 0:
+                ts_ms = exch_ms if exch_ms > 0 else (time.time_ns() // 1_000_000)
+                prev_bbo = self._last_bbo_state.get(sym)
+                if prev_bbo is not None:
+                    prev_bid, prev_ask, prev_ts_ms = prev_bbo
+                    if (
+                        bid_price_e8 == prev_bid
+                        and ask_price_e8 == prev_ask
+                        and (ts_ms - prev_ts_ms) < self.bbo_qty_throttle_ms
+                    ):
+                        return
+                self._last_bbo_state[sym] = (bid_price_e8, ask_price_e8, ts_ms)
             payload = {
-                "bid_price_e8": decimal_str_to_e8(data["b"]),
+                "bid_price_e8": bid_price_e8,
                 "bid_qty_e8": decimal_str_to_e8(data["B"]),
-                "ask_price_e8": decimal_str_to_e8(data["a"]),
+                "ask_price_e8": ask_price_e8,
                 "ask_qty_e8": decimal_str_to_e8(data["A"]),
                 "update_id": int(data["u"]),
             }
@@ -875,15 +905,7 @@ class EpisodeRecorder:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 5.0)
 
-    async def _run_binance_ws(self, binance_symbols: list[str]) -> None:
-        if not binance_symbols:
-            return
-        streams: list[str] = []
-        for sym in binance_symbols:
-            low = sym.lower()
-            streams.append(f"{low}@bookTicker")
-            streams.append(f"{low}@aggTrade")
-        ws_url = BINANCE_WS_BASE + "/".join(streams)
+    async def _run_binance_stream_loop(self, ws_url: str, label: str) -> None:
         backoff = 1.0
         while not self._stop_event.is_set():
             client = AsyncWebSocketClient(ws_url)
@@ -902,13 +924,29 @@ class EpisodeRecorder:
                 raise
             except Exception as exc:
                 if not self._stop_event.is_set():
-                    print(f"[warn] Binance WS error: {exc}", file=sys.stderr)
+                    print(f"[warn] Binance {label} WS error: {exc}", file=sys.stderr)
             finally:
                 await client.close()
 
             if not self._stop_event.is_set():
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 5.0)
+
+    async def _run_binance_bbo_ws(self, binance_symbols: list[str]) -> None:
+        if not binance_symbols:
+            return
+        ws_url = BINANCE_WS_PUBLIC_BASE + "/".join(
+            f"{sym.lower()}@bookTicker" for sym in binance_symbols
+        )
+        await self._run_binance_stream_loop(ws_url, "bookTicker")
+
+    async def _run_binance_agg_ws(self, binance_symbols: list[str]) -> None:
+        if not binance_symbols:
+            return
+        ws_url = BINANCE_WS_MARKET_BASE + "/".join(
+            f"{sym.lower()}@aggTrade" for sym in binance_symbols
+        )
+        await self._run_binance_stream_loop(ws_url, "aggTrade")
 
     async def _timer_stop(self) -> None:
         while not self._stop_event.is_set():
@@ -1016,7 +1054,8 @@ class EpisodeRecorder:
         try:
             tasks.append(asyncio.create_task(self._run_bybit_ws()))
             if binance_symbols:
-                tasks.append(asyncio.create_task(self._run_binance_ws(binance_symbols)))
+                tasks.append(asyncio.create_task(self._run_binance_bbo_ws(binance_symbols)))
+                tasks.append(asyncio.create_task(self._run_binance_agg_ws(binance_symbols)))
             tasks.append(asyncio.create_task(self._timer_stop()))
             await self._stop_event.wait()
         finally:
@@ -1088,6 +1127,7 @@ async def _record_episode_async(
     is_smoke: bool,
     stop_flag: list[bool],
     min_free_disk_gib: float = DEFAULT_MIN_FREE_DISK_GIB,
+    bbo_qty_throttle_ms: int = DEFAULT_BBO_QTY_THROTTLE_MS,
 ) -> dict[str, Any]:
     binance_active = await asyncio.to_thread(fetch_binance_active_symbols)
     binance_syms: list[str] = []
@@ -1120,6 +1160,7 @@ async def _record_episode_async(
         symbols_meta=selected,
         is_smoke=is_smoke,
         min_free_disk_gib=min_free_disk_gib,
+        bbo_qty_throttle_ms=bbo_qty_throttle_ms,
     )
     if stop_flag[0]:
         recorder.request_stop()
@@ -1152,6 +1193,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_TREATMENTS,
         help="Maximum treatment symbols per episode ordered by |fr| desc, turnover desc (default 6)",
     )
+    parser.add_argument(
+        "--bbo-qty-throttle-ms",
+        type=int,
+        default=DEFAULT_BBO_QTY_THROTTLE_MS,
+        help="Min interval in ms for same-price binance_book_ticker qty heartbeats (0 = no filter, default 250)",
+    )
     parser.add_argument("--dry-run-discovery", action="store_true", help="Discover symbols and print JSON")
     parser.add_argument("--mock-discovery-json", type=Path, default=None, help="Offline discovery fixture")
     parser.add_argument("--smoke-seconds", type=int, default=None, help="Short live smoke test duration (s)")
@@ -1166,6 +1213,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.max_treatments < 0:
         print("error: --max-treatments must be >= 0", file=sys.stderr)
+        return 1
+    if args.bbo_qty_throttle_ms < 0:
+        print("error: --bbo-qty-throttle-ms must be >= 0", file=sys.stderr)
         return 1
 
     if args.dry_run_discovery:
@@ -1244,6 +1294,7 @@ def main(argv: list[str] | None = None) -> int:
                 is_smoke=True,
                 stop_flag=stop_flag,
                 min_free_disk_gib=args.min_free_disk_gib,
+                bbo_qty_throttle_ms=args.bbo_qty_throttle_ms,
             )
         )
         print(json.dumps(manifest, indent=2))
@@ -1295,6 +1346,7 @@ def main(argv: list[str] | None = None) -> int:
                     is_smoke=False,
                     stop_flag=stop_flag,
                     min_free_disk_gib=args.min_free_disk_gib,
+                    bbo_qty_throttle_ms=args.bbo_qty_throttle_ms,
                 )
             )
             if manifest.get("recorded") is False:
@@ -1347,6 +1399,7 @@ def main(argv: list[str] | None = None) -> int:
             is_smoke=False,
             stop_flag=stop_flag,
             min_free_disk_gib=args.min_free_disk_gib,
+            bbo_qty_throttle_ms=args.bbo_qty_throttle_ms,
         )
     )
     print(json.dumps(manifest, indent=2))

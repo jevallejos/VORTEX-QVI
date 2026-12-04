@@ -11,7 +11,20 @@ from typing import Any
 
 CRIT_PRE_MS = 30_000
 CRIT_POST_MS = 180_000
+DEFAULT_MAX_SKEW_MS = 2000
+DEFAULT_MAX_TICKER_SKEW_MS = 10_000
 HEX_LOWER = set("0123456789abcdef")
+
+REALTIME_MARKET_KINDS = frozenset(
+    {
+        "l2_snapshot",
+        "l2_delta",
+        "trade",
+        "liquidation",
+        "binance_book_ticker",
+        "binance_agg_trade",
+    }
+)
 
 REQUIRED_MANIFEST_KEYS = (
     "schema_version",
@@ -294,7 +307,11 @@ def _validate_manifest(manifest: Any, episode_dir: Path) -> tuple[list[str], Pat
     return errors, tape_path
 
 
-def audit_episode(episode_dir: Path, max_skew_ms: int = 2000) -> dict[str, Any]:
+def audit_episode(
+    episode_dir: Path,
+    max_skew_ms: int = DEFAULT_MAX_SKEW_MS,
+    max_ticker_skew_ms: int = DEFAULT_MAX_TICKER_SKEW_MS,
+) -> dict[str, Any]:
     """Audit one episode directory containing manifest.json."""
     manifest_path = episode_dir / "manifest.json"
     result: dict[str, Any] = {
@@ -305,6 +322,9 @@ def audit_episode(episode_dir: Path, max_skew_ms: int = 2000) -> dict[str, Any]:
         "manifest_event_count": 0,
         "observed_event_count": 0,
         "max_observed_skew_ms": 0,
+        "max_observed_ticker_skew_ms": 0,
+        "binance_agg_trade_count": 0,
+        "warnings": [],
         "symbol_readiness": [],
         "errors": [],
     }
@@ -339,6 +359,8 @@ def audit_episode(episode_dir: Path, max_skew_ms: int = 2000) -> dict[str, Any]:
     prev_recv_ns: int | None = None
     observed_count = 0
     max_observed_skew_ms = 0
+    max_observed_ticker_skew_ms = 0
+    binance_agg_trade_count = 0
     line_error_count = 0
     books: dict[str, BookAuditState] = {}
 
@@ -391,21 +413,33 @@ def audit_episode(episode_dir: Path, max_skew_ms: int = 2000) -> dict[str, Any]:
                     )
                 prev_recv_ns = recv_ns
 
-                if exch_ms > 0:
-                    skew_ms = abs((recv_ns // 1_000_000) - exch_ms)
-                    if skew_ms > max_observed_skew_ms:
-                        max_observed_skew_ms = skew_ms
-                    if skew_ms > max_skew_ms:
-                        _add_line_err(
-                            f"line {line_no}: clock skew {skew_ms}ms > {max_skew_ms}ms"
-                        )
-
                 kind = ev.get("kind")
                 payload = ev.get("payload")
+
+                if exch_ms > 0:
+                    skew_ms = abs((recv_ns // 1_000_000) - exch_ms)
+                    if kind in REALTIME_MARKET_KINDS:
+                        if skew_ms > max_observed_skew_ms:
+                            max_observed_skew_ms = skew_ms
+                        if skew_ms > max_skew_ms:
+                            _add_line_err(
+                                f"line {line_no}: clock skew {skew_ms}ms > {max_skew_ms}ms (kind={kind})"
+                            )
+                    elif kind == "ticker":
+                        if skew_ms > max_observed_ticker_skew_ms:
+                            max_observed_ticker_skew_ms = skew_ms
+                        if skew_ms > max_ticker_skew_ms:
+                            _add_line_err(
+                                f"line {line_no}: ticker clock skew {skew_ms}ms > {max_ticker_skew_ms}ms"
+                            )
+
                 p_err = _validate_payload(kind, payload)
                 if p_err is not None:
                     _add_line_err(f"line {line_no}: {p_err}")
                     continue
+
+                if kind == "binance_agg_trade":
+                    binance_agg_trade_count += 1
 
                 if ev.get("venue") == "bybit" and kind in ("l2_snapshot", "l2_delta"):
                     ts_ms = exch_ms if exch_ms > 0 else (recv_ns // 1_000_000)
@@ -425,6 +459,8 @@ def audit_episode(episode_dir: Path, max_skew_ms: int = 2000) -> dict[str, Any]:
 
     result["observed_event_count"] = observed_count
     result["max_observed_skew_ms"] = max_observed_skew_ms
+    result["max_observed_ticker_skew_ms"] = max_observed_ticker_skew_ms
+    result["binance_agg_trade_count"] = binance_agg_trade_count
 
     if line_error_count > 20:
         errors.append(f"... {line_error_count - 20} additional line errors omitted")
@@ -463,6 +499,13 @@ def audit_episode(episode_dir: Path, max_skew_ms: int = 2000) -> dict[str, Any]:
             }
         )
 
+    oracle_symbols = [s["symbol"] for s in manifest["symbols"] if s.get("has_binance_oracle")]
+    if oracle_symbols and binance_agg_trade_count == 0:
+        result["warnings"].append(
+            f"binance_agg_trade == 0 despite {len(oracle_symbols)} symbol(s) with "
+            f"has_binance_oracle=True ({', '.join(oracle_symbols)})"
+        )
+
     if not errors:
         result["status"] = "PASS"
     return result
@@ -481,13 +524,30 @@ def discover_episode_dirs(target: Path) -> list[Path]:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="VORTEX-QVI O(1)-RAM Tape Auditor")
     parser.add_argument("path", type=Path, help="Episode directory or parent tapes directory")
-    parser.add_argument("--max-skew-ms", type=int, default=2000, help="Max allowed clock skew in ms")
+    parser.add_argument(
+        "--max-skew-ms",
+        type=int,
+        default=DEFAULT_MAX_SKEW_MS,
+        help="Max allowed clock skew in ms for realtime market channels (default 2000)",
+    )
+    parser.add_argument(
+        "--max-ticker-skew-ms",
+        type=int,
+        default=DEFAULT_MAX_TICKER_SKEW_MS,
+        help="Max allowed clock skew in ms for throttled Bybit ticker metadata channel (default 10000)",
+    )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON report")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.max_skew_ms < 0:
+        print("error: --max-skew-ms must be >= 0", file=sys.stderr)
+        return 1
+    if args.max_ticker_skew_ms < 0:
+        print("error: --max-ticker-skew-ms must be >= 0", file=sys.stderr)
+        return 1
     episode_dirs = discover_episode_dirs(args.path)
     if not episode_dirs:
         msg = f"no episode manifest.json found under: {args.path}"
@@ -497,7 +557,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FAIL: {msg}", file=sys.stderr)
         return 1
 
-    reports = [audit_episode(ep_dir, max_skew_ms=args.max_skew_ms) for ep_dir in episode_dirs]
+    reports = [
+        audit_episode(
+            ep_dir,
+            max_skew_ms=args.max_skew_ms,
+            max_ticker_skew_ms=args.max_ticker_skew_ms,
+        )
+        for ep_dir in episode_dirs
+    ]
     overall_pass = all(r["status"] == "PASS" for r in reports)
 
     if args.json:
@@ -519,6 +586,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"[{rep['status']}] {rep['episode_id']} "
                 f"events={rep['observed_event_count']}/{rep['manifest_event_count']} "
                 f"skew_max={rep['max_observed_skew_ms']}ms "
+                f"ticker_skew_max={rep['max_observed_ticker_skew_ms']}ms "
+                f"binance_agg_trade={rep['binance_agg_trade_count']} "
                 f"settled_fr={ready_cnt}/{total_sym}"
             )
             for sym_info in rep["symbol_readiness"]:
@@ -529,6 +598,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"crit_gaps={sym_info['crit_gaps']} "
                     f"oracle={sym_info['has_binance_oracle']}"
                 )
+            for warn in rep["warnings"]:
+                print(f"  [warn] {warn}")
             for err in rep["errors"]:
                 print(f"  ! {err}")
 

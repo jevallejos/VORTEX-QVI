@@ -1567,3 +1567,507 @@ fn test_s1_blocks_impulsive_entry_during_supercritical_or_accelerating_hawkes() 
         "S1 must allow entry once Hawkes decelerates"
     );
 }
+
+#[test]
+fn test_phase_0_2_binance_streams_bbo_dedup_and_skew_audit() {
+    let root = repo_root();
+    let rec_py = root.join("scripts").join("record_qvi_funding_l2.py");
+    let aud_py = root.join("scripts").join("audit_qvi_tape.py");
+    let tmp = TempDirGuard::new("phase_0_2");
+
+    // 1 & 2. Verify Binance split URLs, parallel WS tasks, BBO dedup, lossless aggTrade,
+    // and ticker exclusion from manifest max_clock_skew_ms.
+    let py_verify = r#"
+import asyncio
+import gzip
+import importlib.util
+import json
+import pathlib
+import sys
+import time
+
+spec = importlib.util.spec_from_file_location("record_qvi_funding_l2", sys.argv[1])
+assert spec is not None and spec.loader is not None
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+tmp_dir = pathlib.Path(sys.argv[2])
+
+# (a) Exact split URL constants and CLI defaults
+assert mod.BINANCE_WS_PUBLIC_BASE == "wss://fstream.binance.com/public/stream?streams="
+assert mod.BINANCE_WS_MARKET_BASE == "wss://fstream.binance.com/market/stream?streams="
+assert not hasattr(mod, "BINANCE_WS_BASE")
+
+parser = mod.build_arg_parser()
+assert parser.parse_args([]).bbo_qty_throttle_ms == 250
+assert parser.parse_args(["--bbo-qty-throttle-ms", "0"]).bbo_qty_throttle_ms == 0
+
+# (b) Independent parallel WS stream tasks connect to exact /public/stream and /market/stream URLs
+def make_meta(sym: str, has_oracle: bool = True) -> dict:
+    return {
+        "symbol": sym,
+        "funding_interval_hours": 1,
+        "predicted_fr": -0.002,
+        "predicted_fr_e8": -200_000,
+        "settled_fr": None,
+        "settled_fr_e8": None,
+        "mark_price_settle_e8": 5_000_000_000_000,
+        "is_control": False,
+        "is_anchor_btc": sym == "BTCUSDT",
+        "l2_corrupted": False,
+        "l2_gap_count": 0,
+        "has_binance_oracle": has_oracle,
+    }
+
+seen_urls: list[str] = []
+orig_ws_cls = mod.AsyncWebSocketClient
+
+class MockWsClient:
+    def __init__(self, url: str, connect_timeout: float = 15.0) -> None:
+        self.url = url
+        self._delivered = False
+
+    async def connect(self) -> None:
+        seen_urls.append(self.url)
+
+    async def send_text(self, text: str) -> None:
+        return None
+
+    async def recv_text(self, timeout: float | None = None) -> str | None:
+        if not self._delivered:
+            self._delivered = True
+            await asyncio.sleep(0.01)
+            return "{}"
+        await asyncio.sleep(0.05)
+        return None
+
+    async def close(self) -> None:
+        return None
+
+mod.AsyncWebSocketClient = MockWsClient
+try:
+    async def check_parallel_ws() -> None:
+        rec_ws = mod.EpisodeRecorder(
+            out_dir=tmp_dir,
+            episode_id="ws_check",
+            cluster_hour_utc="2026-12-04T00:00:00Z",
+            t_settle_ms=1_796_342_400_000,
+            window_start_ms=1_796_342_040_000,
+            window_end_ms=1_796_343_000_000,
+            symbols_meta=[make_meta("BTCUSDT"), make_meta("SOLUSDT")],
+            is_smoke=True,
+        )
+        async def stopper() -> None:
+            for _ in range(100):
+                if len(seen_urls) >= 3:
+                    break
+                await asyncio.sleep(0.01)
+            rec_ws.request_stop()
+
+        stopper_task = asyncio.create_task(stopper())
+        await rec_ws.record(["BTCUSDT", "SOLUSDT"])
+        await stopper_task
+
+    asyncio.run(check_parallel_ws())
+finally:
+    mod.AsyncWebSocketClient = orig_ws_cls
+
+expected_pub = "wss://fstream.binance.com/public/stream?streams=btcusdt@bookTicker/solusdt@bookTicker"
+expected_mkt = "wss://fstream.binance.com/market/stream?streams=btcusdt@aggTrade/solusdt@aggTrade"
+assert expected_pub in seen_urls, f"missing public bookTicker URL in {seen_urls}"
+assert expected_mkt in seen_urls, f"missing market aggTrade URL in {seen_urls}"
+
+# Also verify individual task coroutines build exact URLs
+seen_direct: list[str] = []
+class MockDirectClient(MockWsClient):
+    async def connect(self) -> None:
+        seen_direct.append(self.url)
+        rec_direct.request_stop()
+
+mod.AsyncWebSocketClient = MockDirectClient
+try:
+    rec_direct = mod.EpisodeRecorder(
+        out_dir=tmp_dir,
+        episode_id="ws_direct",
+        cluster_hour_utc="2026-12-04T00:00:00Z",
+        t_settle_ms=1_796_342_400_000,
+        window_start_ms=1_796_342_040_000,
+        window_end_ms=1_796_343_000_000,
+        symbols_meta=[make_meta("BTCUSDT"), make_meta("SOLUSDT")],
+        is_smoke=True,
+    )
+    asyncio.run(rec_direct._run_binance_bbo_ws(["BTCUSDT", "SOLUSDT"]))
+    rec_direct._stop_event.clear()
+    asyncio.run(rec_direct._run_binance_agg_ws(["BTCUSDT", "SOLUSDT"]))
+finally:
+    mod.AsyncWebSocketClient = orig_ws_cls
+
+assert seen_direct == [expected_pub, expected_mkt], f"unexpected direct URLs: {seen_direct}"
+
+# (c) BBO deduplication (250ms default) + 100% lossless aggTrade
+def feed_bbo(rec, sym: str, ts_ms: int, bid: str, bqty: str, ask: str, aqty: str, uid: int) -> None:
+    msg = {
+        "stream": f"{sym.lower()}@bookTicker",
+        "data": {
+            "s": sym,
+            "T": ts_ms,
+            "b": bid,
+            "B": bqty,
+            "a": ask,
+            "A": aqty,
+            "u": uid,
+        },
+    }
+    rec._handle_binance_message(json.dumps(msg))
+
+def feed_agg(rec, sym: str, ts_ms: int, px: str, qty: str, is_buyer_maker: bool, agg_id: int) -> None:
+    msg = {
+        "stream": f"{sym.lower()}@aggTrade",
+        "data": {
+            "s": sym,
+            "T": ts_ms,
+            "p": px,
+            "q": qty,
+            "m": is_buyer_maker,
+            "a": agg_id,
+        },
+    }
+    rec._handle_binance_message(json.dumps(msg))
+
+t0 = int(time.time() * 1000) - 1000
+rec_dedup = mod.EpisodeRecorder(
+    out_dir=tmp_dir,
+    episode_id="dedup_250",
+    cluster_hour_utc="2026-12-04T00:00:00Z",
+    t_settle_ms=1_796_342_400_000,
+    window_start_ms=1_796_342_040_000,
+    window_end_ms=1_796_343_000_000,
+    symbols_meta=[make_meta("BTCUSDT"), make_meta("SOLUSDT")],
+    is_smoke=True,
+    bbo_qty_throttle_ms=250,
+)
+rec_dedup._gz_file = gzip.open(rec_dedup.tape_path, "wb", compresslevel=6)
+try:
+    feed_bbo(rec_dedup, "BTCUSDT", t0 + 0, "50000.0", "1.0", "50001.0", "1.0", 1)
+    feed_bbo(rec_dedup, "BTCUSDT", t0 + 50, "50000.0", "2.0", "50001.0", "1.0", 2)
+    feed_bbo(rec_dedup, "BTCUSDT", t0 + 249, "50000.0", "2.0", "50001.0", "3.0", 3)
+    feed_bbo(rec_dedup, "BTCUSDT", t0 + 250, "50000.0", "4.0", "50001.0", "3.0", 4)
+    feed_bbo(rec_dedup, "BTCUSDT", t0 + 300, "50000.0", "5.0", "50001.0", "3.0", 5)
+    feed_bbo(rec_dedup, "BTCUSDT", t0 + 310, "50000.5", "5.0", "50001.0", "3.0", 6)
+    feed_bbo(rec_dedup, "BTCUSDT", t0 + 320, "50000.5", "5.0", "50001.5", "3.0", 7)
+    feed_bbo(rec_dedup, "BTCUSDT", t0 + 400, "50000.5", "6.0", "50001.5", "4.0", 8)
+    feed_bbo(rec_dedup, "BTCUSDT", t0 + 570, "50000.5", "7.0", "50001.5", "4.0", 9)
+    feed_bbo(rec_dedup, "SOLUSDT", t0 + 10, "150.0", "10.0", "150.1", "10.0", 101)
+
+    for idx, dt_ms in enumerate((0, 0, 1, 1, 2)):
+        feed_agg(rec_dedup, "BTCUSDT", t0 + dt_ms, "50000.5", "0.25", idx % 2 == 0, 501 + idx)
+finally:
+    rec_dedup._gz_file.close()
+    rec_dedup._gz_file = None
+
+with gzip.open(rec_dedup.tape_path, "rt", encoding="utf-8") as fh:
+    evs = [json.loads(line) for line in fh]
+
+btc_uids = [e["payload"]["update_id"] for e in evs if e["kind"] == "binance_book_ticker" and e["symbol"] == "BTCUSDT"]
+sol_uids = [e["payload"]["update_id"] for e in evs if e["kind"] == "binance_book_ticker" and e["symbol"] == "SOLUSDT"]
+agg_ids = [e["payload"]["agg_id"] for e in evs if e["kind"] == "binance_agg_trade"]
+assert btc_uids == [1, 4, 6, 7, 9], f"unexpected BTC BBO update_ids: {btc_uids}"
+assert sol_uids == [101], f"unexpected SOL BBO update_ids: {sol_uids}"
+assert agg_ids == [501, 502, 503, 504, 505], f"aggTrade must never be filtered: {agg_ids}"
+
+# (d) bbo_qty_throttle_ms=0 disables filtering completely
+rec_nothrottle = mod.EpisodeRecorder(
+    out_dir=tmp_dir,
+    episode_id="dedup_0",
+    cluster_hour_utc="2026-12-04T00:00:00Z",
+    t_settle_ms=1_796_342_400_000,
+    window_start_ms=1_796_342_040_000,
+    window_end_ms=1_796_343_000_000,
+    symbols_meta=[make_meta("BTCUSDT")],
+    is_smoke=True,
+    bbo_qty_throttle_ms=0,
+)
+rec_nothrottle._gz_file = gzip.open(rec_nothrottle.tape_path, "wb", compresslevel=6)
+try:
+    feed_bbo(rec_nothrottle, "BTCUSDT", t0 + 0, "50000.0", "1.0", "50001.0", "1.0", 10)
+    feed_bbo(rec_nothrottle, "BTCUSDT", t0 + 10, "50000.0", "2.0", "50001.0", "1.0", 11)
+    feed_bbo(rec_nothrottle, "BTCUSDT", t0 + 20, "50000.0", "3.0", "50001.0", "1.0", 12)
+finally:
+    rec_nothrottle._gz_file.close()
+    rec_nothrottle._gz_file = None
+
+with gzip.open(rec_nothrottle.tape_path, "rt", encoding="utf-8") as fh:
+    nt_uids = [json.loads(line)["payload"]["update_id"] for line in fh]
+assert nt_uids == [10, 11, 12], f"throttle=0 failed: {nt_uids}"
+
+# (e) ticker excluded from max_clock_skew_ms while realtime l2_delta included
+rec_skew = mod.EpisodeRecorder(
+    out_dir=tmp_dir,
+    episode_id="skew_excl",
+    cluster_hour_utc="2026-12-04T00:00:00Z",
+    t_settle_ms=1_796_342_400_000,
+    window_start_ms=1_796_342_040_000,
+    window_end_ms=1_796_343_000_000,
+    symbols_meta=[make_meta("BTCUSDT", has_oracle=False)],
+    is_smoke=True,
+)
+rec_skew._gz_file = gzip.open(rec_skew.tape_path, "wb", compresslevel=6)
+try:
+    now_ms = int(time.time() * 1000)
+    rec_skew._handle_bybit_message(json.dumps({
+        "topic": "tickers.BTCUSDT",
+        "ts": now_ms - 3500,
+        "data": {"symbol": "BTCUSDT", "markPrice": "50000.0", "fundingRate": "0.0001"},
+    }))
+    rec_skew._handle_bybit_message(json.dumps({
+        "topic": "orderbook.50.BTCUSDT",
+        "type": "snapshot",
+        "ts": now_ms - 50,
+        "data": {"seq": 1, "u": 1, "b": [["50000.0", "1.0"]], "a": [["50001.0", "1.0"]]},
+    }))
+finally:
+    rec_skew._gz_file.close()
+    rec_skew._gz_file = None
+
+assert rec_skew.max_clock_skew_ms < 1000, f"ticker contaminated max_clock_skew_ms: {rec_skew.max_clock_skew_ms}"
+assert rec_skew.max_clock_skew_ms >= 40, f"expected realtime l2 skew >= 40ms, got {rec_skew.max_clock_skew_ms}"
+"#;
+
+    let py_out = Command::new("python")
+        .args(["-c", py_verify])
+        .arg(&rec_py)
+        .arg(tmp.path.join("py_work"))
+        .output()
+        .expect("run python phase 0.2 unit test");
+    assert!(
+        py_out.status.success(),
+        "phase 0.2 python test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&py_out.stdout),
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+
+    // 3. Audit tests: ticker skew vs realtime skew separation + binance_agg_trade summary/warnings
+    let ev_skew =
+        |recv_ns: i64, exch_ms: i64, venue: Venue, symbol: &str, body: TapePayload| TapeEvent {
+            v: 1,
+            recv_ns,
+            exch_ms,
+            venue,
+            symbol: symbol.to_owned(),
+            body,
+        };
+
+    let t_settle_ms: i64 = 1_796_342_400_000;
+    let ts0_ns = t_settle_ms * 1_000_000;
+    let p99 = 99 * SCALE_E8 as i64;
+    let p100 = 100 * SCALE_E8 as i64;
+    let qty = 10 * SCALE_E8 as i64;
+
+    let base_events = |ticker_skew_ms: i64, l2_skew_ms: i64, include_agg: bool| -> Vec<TapeEvent> {
+        let r1 = ts0_ns - 50_000_000_000;
+        let r2 = ts0_ns - 40_000_000_000;
+        let r3 = ts0_ns + 1_000_000_000;
+        let r4 = ts0_ns + 2_000_000_000;
+        let mut list = vec![
+            ev_skew(
+                r1,
+                (r1 / 1_000_000) - ticker_skew_ms,
+                Venue::Bybit,
+                "BTCUSDT",
+                TapePayload::Ticker {
+                    mark_price_e8: Some(p100),
+                    index_price_e8: Some(p100),
+                    funding_rate_e8: Some(5_000),
+                    next_funding_time_ms: Some(t_settle_ms),
+                    open_interest_e8: Some(qty),
+                },
+            ),
+            ev_skew(
+                r2,
+                r2 / 1_000_000,
+                Venue::Bybit,
+                "BTCUSDT",
+                TapePayload::L2Snapshot {
+                    seq: 1,
+                    u: 1,
+                    bids: vec![[p99, qty]],
+                    asks: vec![[p100, qty]],
+                },
+            ),
+            ev_skew(
+                r3,
+                (r3 / 1_000_000) - l2_skew_ms,
+                Venue::Bybit,
+                "BTCUSDT",
+                TapePayload::L2Delta {
+                    seq: 2,
+                    u: 2,
+                    bids: vec![[p99, qty + 1]],
+                    asks: vec![],
+                },
+            ),
+        ];
+        if include_agg {
+            list.push(ev_skew(
+                r4,
+                r4 / 1_000_000,
+                Venue::Binance,
+                "BTCUSDT",
+                TapePayload::BinanceAggTrade {
+                    price_e8: p100,
+                    qty_e8: qty,
+                    side: Side::Buy,
+                    agg_id: 7001,
+                },
+            ));
+        }
+        list
+    };
+
+    // Ep 1: ticker skew = 3500ms, realtime skew = 0ms, oracle=true, agg_trade=1 -> PASS
+    let ep1 = tmp.path.join("ep_ticker_3500_ok");
+    write_episode_dir(
+        &ep1,
+        "ep_ticker_3500_ok",
+        "2026-12-04T00:00:00Z",
+        t_settle_ms,
+        base_events(3500, 0, true),
+        vec![sym_meta("BTCUSDT", 8, 5_000, p100, false, true, true)],
+        true,
+    );
+    let ep1_json_out = Command::new("python")
+        .arg(&aud_py)
+        .args([
+            "--max-skew-ms",
+            "2000",
+            "--max-ticker-skew-ms",
+            "10000",
+            "--json",
+        ])
+        .arg(&ep1)
+        .output()
+        .expect("audit ep1 json");
+    assert!(
+        ep1_json_out.status.success(),
+        "ep1 failed: {}",
+        String::from_utf8_lossy(&ep1_json_out.stdout)
+    );
+    let ep1_val: serde_json::Value =
+        serde_json::from_slice(&ep1_json_out.stdout).expect("parse ep1 json");
+    assert_eq!(ep1_val["status"], "PASS");
+    assert_eq!(ep1_val["episodes"][0]["max_observed_skew_ms"], 0);
+    assert_eq!(ep1_val["episodes"][0]["max_observed_ticker_skew_ms"], 3500);
+    assert_eq!(ep1_val["episodes"][0]["binance_agg_trade_count"], 1);
+    assert_eq!(ep1_val["episodes"][0]["warnings"], serde_json::json!([]));
+
+    let ep1_txt_out = Command::new("python")
+        .arg(&aud_py)
+        .args(["--max-skew-ms", "2000", "--max-ticker-skew-ms", "10000"])
+        .arg(&ep1)
+        .output()
+        .expect("audit ep1 text");
+    assert!(ep1_txt_out.status.success());
+    let ep1_txt = String::from_utf8_lossy(&ep1_txt_out.stdout);
+    assert!(ep1_txt.contains("binance_agg_trade=1"), "{ep1_txt}");
+    assert!(ep1_txt.contains("ticker_skew_max=3500ms"), "{ep1_txt}");
+
+    // Ep 2: ticker skew = 10500ms -> FAIL under default --max-ticker-skew-ms 10000
+    let ep2 = tmp.path.join("ep_ticker_10500_fail");
+    write_episode_dir(
+        &ep2,
+        "ep_ticker_10500_fail",
+        "2026-12-04T00:00:00Z",
+        t_settle_ms,
+        base_events(10_500, 0, true),
+        vec![sym_meta("BTCUSDT", 8, 5_000, p100, false, true, true)],
+        false,
+    );
+    let ep2_out = Command::new("python")
+        .arg(&aud_py)
+        .arg("--json")
+        .arg(&ep2)
+        .output()
+        .expect("audit ep2");
+    assert!(
+        !ep2_out.status.success(),
+        "ep2 must FAIL on ticker skew 10500ms"
+    );
+    let ep2_txt = String::from_utf8_lossy(&ep2_out.stdout);
+    assert!(
+        ep2_txt.contains("ticker clock skew 10500ms > 10000ms"),
+        "{ep2_txt}"
+    );
+
+    // Ep 3: l2_delta skew = 2500ms -> FAIL under --max-skew-ms 2000 --max-ticker-skew-ms 10000
+    let ep3 = tmp.path.join("ep_l2_2500_fail");
+    write_episode_dir(
+        &ep3,
+        "ep_l2_2500_fail",
+        "2026-12-04T00:00:00Z",
+        t_settle_ms,
+        base_events(0, 2500, true),
+        vec![sym_meta("BTCUSDT", 8, 5_000, p100, false, true, true)],
+        false,
+    );
+    let ep3_out = Command::new("python")
+        .arg(&aud_py)
+        .args([
+            "--max-skew-ms",
+            "2000",
+            "--max-ticker-skew-ms",
+            "10000",
+            "--json",
+        ])
+        .arg(&ep3)
+        .output()
+        .expect("audit ep3");
+    assert!(
+        !ep3_out.status.success(),
+        "ep3 must FAIL on l2_delta skew 2500ms"
+    );
+    let ep3_txt = String::from_utf8_lossy(&ep3_out.stdout);
+    assert!(ep3_txt.contains("clock skew 2500ms > 2000ms"), "{ep3_txt}");
+
+    // Ep 4: has_binance_oracle=true & binance_agg_trade=0 -> PASS with warning
+    let ep4 = tmp.path.join("ep_oracle_warn");
+    write_episode_dir(
+        &ep4,
+        "ep_oracle_warn",
+        "2026-12-04T00:00:00Z",
+        t_settle_ms,
+        base_events(0, 0, false),
+        vec![sym_meta("BTCUSDT", 8, 5_000, p100, false, true, true)],
+        false,
+    );
+    let ep4_out = Command::new("python")
+        .arg(&aud_py)
+        .arg(&ep4)
+        .output()
+        .expect("audit ep4");
+    assert!(ep4_out.status.success(), "ep4 must PASS with warning only");
+    let ep4_txt = String::from_utf8_lossy(&ep4_out.stdout);
+    assert!(ep4_txt.contains("binance_agg_trade=0"), "{ep4_txt}");
+    assert!(ep4_txt.contains("[warn]"), "{ep4_txt}");
+
+    // Ep 5: has_binance_oracle=false & binance_agg_trade=0 -> PASS with no warnings
+    let ep5 = tmp.path.join("ep_no_oracle_ok");
+    write_episode_dir(
+        &ep5,
+        "ep_no_oracle_ok",
+        "2026-12-04T00:00:00Z",
+        t_settle_ms,
+        base_events(0, 0, false),
+        vec![sym_meta("BTCUSDT", 8, 5_000, p100, false, true, false)],
+        false,
+    );
+    let ep5_out = Command::new("python")
+        .arg(&aud_py)
+        .arg("--json")
+        .arg(&ep5)
+        .output()
+        .expect("audit ep5");
+    assert!(ep5_out.status.success());
+    let ep5_val: serde_json::Value =
+        serde_json::from_slice(&ep5_out.stdout).expect("parse ep5 json");
+    assert_eq!(ep5_val["episodes"][0]["warnings"], serde_json::json!([]));
+}

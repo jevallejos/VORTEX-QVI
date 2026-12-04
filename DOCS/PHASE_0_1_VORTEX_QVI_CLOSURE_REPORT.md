@@ -602,3 +602,27 @@ Each recorded episode streams a `960 s` window (`T_settle - 360 s` to `T_settle 
    .\target\release\vortex-qvi.exe scan-qvi-funding --tapes .\tapes --json > scan_report_final.json
    ```
    Confirm `GLOBAL_MAX_ABS_DRIFT_E8=0`, confirm `VALID_TREATMENT_CLUSTERS >= 20`, and read `BINDING_ANY_PASS` from `PROFILE=vip0_rtt50ms` (`is_binding=true`) across all 9 variants. Any variant failing Holm-311 (`T_CRIT_311 = 4.157646`), `DSR_311 >= 0.95`, `H0_T < 2.0`, or split-half (`H1`, `H2`) positivity is strictly falsified (`GateVerdict::Fail`) with zero post-hoc parameter tuning.
+
+---
+
+## 7. Addendum — Phase 0.2 Micro-Patch (Binance Split Streams, BBO Dedup & Metadata Skew)
+
+Live verification on `sniper-tokio` identified three Phase 0 operational edge conditions that were patched strictly in `scripts/`, `tests/qvi_causality_e2e_tests.rs`, and `DOCS/` (zero edits to `src/` or `Cargo.toml`; `manifest.json` v1 schema preserved untouched):
+
+1. **Split Binance Futures WebSocket Endpoints (`scripts/record_qvi_funding_l2.py`)**:
+   - The unified `wss://fstream.binance.com/stream?streams=...` endpoint returned `0` events for `@aggTrade`. Live probe confirmed Binance Futures requires two dedicated endpoints:
+     - `BINANCE_WS_PUBLIC_BASE = "wss://fstream.binance.com/public/stream?streams="` (subscribes `@bookTicker`)
+     - `BINANCE_WS_MARKET_BASE = "wss://fstream.binance.com/market/stream?streams="` (subscribes `@aggTrade`, verified `307 evt / 4s` on `BTCUSDT`)
+   - `_run_binance_bbo_ws` and `_run_binance_agg_ws` run as independent parallel `asyncio` tasks via `_run_binance_stream_loop`, each maintaining isolated exponential reconnect backoff ($1\text{s} \to 2\text{s} \to 4\text{s} \to 5\text{s}$).
+2. **Lossless-Price `binance_book_ticker` Deduplication & Lossless `@aggTrade`**:
+   - Unfiltered `binance_book_ticker` emitted `~1,700 msg/s` (`~64 MB` per 16-minute episode). `_handle_binance_message` now emits immediately on any change in `(bid_price_e8, ask_price_e8)` per symbol while throttling same-price quantity-only updates to at most 1 heartbeat per `--bbo-qty-throttle-ms` (`250 ms` default; `0` disables throttling).
+   - `aggTrade` (`binance_agg_trade`) never undergoes filtering or throttling (`100%` lossless for $I_{\text{perm,lead}}$).
+3. **Real-Time vs. Throttled Metadata Clock-Skew Separation (`record_qvi_funding_l2.py` & `audit_qvi_tape.py`)**:
+   - Bybit's throttled `ticker` metadata stream exhibits up to `~1,880 ms` skew while real-time feeds sit at `70–82 ms`.
+   - `EpisodeRecorder.emit_event` computes `max_clock_skew_ms` strictly over the 6 real-time market channels (`l2_snapshot`, `l2_delta`, `trade`, `liquidation`, `binance_book_ticker`, `binance_agg_trade`), excluding `ticker`.
+   - `audit_qvi_tape.py` enforces `--max-skew-ms` (default `2000`) strictly on those 6 real-time channels, adds `--max-ticker-skew-ms` (default `10000`) for `ticker`, reports `binance_agg_trade` count per episode, and emits a non-fatal `[warn]` when `has_binance_oracle=True` symbols yield `binance_agg_trade == 0`.
+4. **Updated `sniper-tokio` Disk Projection (`11 GiB` Free, `3.0 GiB` Hard Floor $\implies$ `8.0 GiB` Usable Budget)**:
+   - Pre-patch unfiltered BBO reached `~64 MB/episode` (`~1.5 GB/day` at 24h or `~0.77 GB/day` at 12 ep/day). With 250 ms same-price BBO deduplication (`~8–18 MB/episode` compressed under `gzip -6`):
+     - **14 days (`3–8` ep/day, `42–112` episodes):** **`0.34 GB – 2.02 GB`** (`>= 5.98 GB` headroom above `3.0 GiB` floor).
+     - **30 days (`3–8` ep/day, `90–240` episodes):** **`0.72 GB – 4.32 GB`** (comfortably within `8.0 GiB` usable cap).
+     - **30 days heavy (`12` ep/day, `360` episodes @ `18 MB`):** **`~6.48 GB`** (fits inside `8.0 GiB` usable budget with `--min-free-disk-gib 3.0` guard active).

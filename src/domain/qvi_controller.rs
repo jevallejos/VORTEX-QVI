@@ -105,10 +105,11 @@ fn hawkes_allows(
     if is_reducing(input.inventory_ratio, dir) {
         return true;
     }
-    if input.rho_t >= params.rho_crit_cancel {
-        return false;
+    if require_decel_on_open {
+        input.rho_t < params.rho_crit_cancel && input.drho_dt < 0.0
+    } else {
+        true
     }
-    !(require_decel_on_open && input.drho_dt >= 0.0)
 }
 
 /// Evaluates the deterministic HJB-QVI boundary with optional Hawkes deceleration gate on opens.

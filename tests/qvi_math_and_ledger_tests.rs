@@ -17,7 +17,7 @@ use vortex_qvi::domain::qvi_controller::{
 use vortex_qvi::domain::stats::{
     evaluate_profile_grid, t_crit_for_m, GateVerdict, VariantEvalInput, ALPHA_FWER, M_CUM,
 };
-use vortex_qvi::domain::tim_hawkes::{HawkesTimState, TimHawkesParams};
+use vortex_qvi::domain::tim_hawkes::{HawkesTimState, TimHawkesParams, BASELINE_TAU_SEC};
 use vortex_qvi::domain::types::{
     Direction, NotionalE8, PriceE8, QtyE8, RateE8, Side, TapeEvent, TapePayload, Venue, SCALE_E8,
 };
@@ -595,15 +595,45 @@ fn test_qvi_controller_impulsive_boundary_and_cancels() {
         other => panic!("expected ImpulsiveTaker Short, got {other:?}"),
     }
 
-    // Supercritical Hawkes (rho_t >= rho_crit_cancel) blocks opening/increasing but allows reducing!
+    // Critical Hawkes (rho_t >= rho_crit_cancel) blocks S1 and cancels PassiveQuote,
+    // while permitting S2/S3 ImpulsiveTaker (require_decel_on_open == false) and reducing exits.
     let crit_open = QviMarketInput {
         expected_alpha_bps: 30.0,
         inventory_ratio: 0.0,
         rho_t: params.rho_crit_cancel,
         ..base
     };
-    assert_eq!(
+    assert!(matches!(
         decide_with_hawkes_gate(&params, &crit_open, false),
+        QviDecision::ImpulsiveTaker {
+            direction: Direction::Long,
+            ..
+        }
+    ));
+    let crit_open_s1 = QviMarketInput {
+        drho_dt: -0.10,
+        ..crit_open
+    };
+    assert_eq!(
+        decide_with_hawkes_gate(&params, &crit_open_s1, true),
+        QviDecision::Cancel {
+            reason: CancelReason::CriticalHawkesRegime
+        }
+    );
+    let crit_passive = QviMarketInput {
+        expected_alpha_bps: 10.0, // below impulse_cost = 21.5 -> passive region
+        inventory_ratio: 0.0,
+        rho_t: params.rho_crit_cancel,
+        ..base
+    };
+    assert_eq!(
+        decide_with_hawkes_gate(&params, &crit_passive, false),
+        QviDecision::Cancel {
+            reason: CancelReason::CriticalHawkesRegime
+        }
+    );
+    assert_eq!(
+        decide(&params, &crit_passive),
         QviDecision::Cancel {
             reason: CancelReason::CriticalHawkesRegime
         }
@@ -616,6 +646,13 @@ fn test_qvi_controller_impulsive_boundary_and_cancels() {
     };
     assert!(matches!(
         decide_with_hawkes_gate(&params, &crit_reduce, false),
+        QviDecision::ImpulsiveTaker {
+            direction: Direction::Short,
+            ..
+        }
+    ));
+    assert!(matches!(
+        decide_with_hawkes_gate(&params, &crit_reduce, true),
         QviDecision::ImpulsiveTaker {
             direction: Direction::Short,
             ..
@@ -986,4 +1023,95 @@ fn test_qvi_quadratic_inventory_no_instant_churn() {
         }
         other => panic!("expected risk-reducing Short exit, got {other:?}"),
     }
+}
+
+#[test]
+fn test_hawkes_causal_baseline_normalization_stationary_vs_burst() {
+    let params = TimHawkesParams::default();
+    let t0_ns: i64 = 1_700_000_000_000_000_000;
+
+    // (a) Stationary flow at 100 trades/s over 360s converges to mu_eff ~ 95..100 s^-1 and rho_t < 0.60
+    let mut stationary = HawkesTimState::new(params).expect("init stationary");
+    let dt_stat_ns: i64 = 10_000_000; // 10 ms => 100 trades/s
+    let n_stat: i64 = 36_000;
+    for i in 0..n_stat {
+        let ts = t0_ns + i * dt_stat_ns;
+        let side = if i % 2 == 0 { Side::Buy } else { Side::Sell };
+        stationary
+            .on_bybit_trade(ts, side, 1_000.0)
+            .expect("stationary trade");
+    }
+    let mu_eff_stat = stationary.mu_eff();
+    assert!(
+        (mu_eff_stat - stationary.n_base / BASELINE_TAU_SEC).abs() < 1e-12,
+        "mu_eff must equal n_base / BASELINE_TAU_SEC above floor"
+    );
+    assert!(
+        (95.0..=100.5).contains(&mu_eff_stat),
+        "expected stationary mu_eff in [95, 100.5], got {mu_eff_stat}"
+    );
+    assert!(
+        stationary.rho_t > 0.40 && stationary.rho_t < 0.60,
+        "stationary 100/s flow must not saturate rho_t >= 0.85, got {}",
+        stationary.rho_t
+    );
+
+    // (b) Sudden burst over stationary baseline:
+    // Because 2/3 of TimHawkesParams::default() branching mass sits in the 20s slow kernel,
+    // a 10x burst (1000/s) drives rho_t > 0.75 with drho_dt > 0 within 2s, while >= 21.2x (tested at 25x)
+    // crosses rho_t >= 0.85 within <= 2s.
+    let t_stat_end = t0_ns + (n_stat - 1) * dt_stat_ns;
+    let mut burst_10x = stationary.clone();
+    let t_burst_start = t_stat_end + dt_stat_ns;
+    for k in 0..2_000_i64 {
+        let ts = t_burst_start + k * 1_000_000; // 1 ms => 1,000 trades/s (10x)
+        let side = if k % 2 == 0 { Side::Buy } else { Side::Sell };
+        burst_10x
+            .on_bybit_trade(ts, side, 1_000.0)
+            .expect("10x burst trade");
+    }
+    assert!(
+        burst_10x.rho_t > 0.75 && burst_10x.drho_dt > 0.0,
+        "10x burst over 2s must strongly elevate rho_t (>0.75) with drho_dt > 0, got rho_t={}, drho_dt={}",
+        burst_10x.rho_t,
+        burst_10x.drho_dt
+    );
+
+    let mut burst_25x = stationary;
+    let mut cross_dt_ns: Option<i64> = None;
+    for k in 0..5_000_i64 {
+        let ts = t_burst_start + k * 400_000; // 0.4 ms => 2,500 trades/s (25x)
+        let side = if k % 2 == 0 { Side::Buy } else { Side::Sell };
+        burst_25x
+            .on_bybit_trade(ts, side, 1_000.0)
+            .expect("25x burst trade");
+        if cross_dt_ns.is_none() && burst_25x.rho_t >= 0.85 && burst_25x.drho_dt > 0.0 {
+            cross_dt_ns = Some(ts - t_stat_end);
+        }
+    }
+    let crossed_in_ns = cross_dt_ns.expect("25x burst must cross rho_t >= 0.85 within 2s");
+    assert!(
+        crossed_in_ns <= 2_000_000_000,
+        "expected crossing within <= 2s, took {} ns",
+        crossed_in_ns
+    );
+    assert!(
+        burst_25x.rho_t >= 0.85 && burst_25x.drho_dt > 0.0,
+        "25x burst at 2s must sustain rho_t >= 0.85 and drho_dt > 0, got rho_t={}, drho_dt={}",
+        burst_25x.rho_t,
+        burst_25x.drho_dt
+    );
+
+    // (c) Low-rate regime (3 trades in 1s) preserves exact mu_eff == 1.0 s^-1 floor
+    let mut low = HawkesTimState::new(params).expect("init low");
+    low.on_bybit_trade(t0_ns, Side::Buy, 10_000.0)
+        .expect("low 1");
+    low.on_bybit_trade(t0_ns + 500_000_000, Side::Sell, 10_000.0)
+        .expect("low 2");
+    low.on_bybit_trade(t0_ns + 1_000_000_000, Side::Buy, 10_000.0)
+        .expect("low 3");
+    assert!(low.n_base < BASELINE_TAU_SEC);
+    assert!((low.mu_eff() - 1.0).abs() < 1e-15);
+    assert!((low.lambda_pos - (params.mu_pos + low.r_pos)).abs() < 1e-12);
+    assert!((low.lambda_neg - (params.mu_neg + low.r_neg)).abs() < 1e-12);
 }

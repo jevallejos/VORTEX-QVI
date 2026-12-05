@@ -643,3 +643,35 @@ Phase 1.1 closes strictly under **Path 1 (pure Dual-Clock causality)** with zero
    - Replaying live capture `20261204_0800Z` (`2,071,829` events, `6` treatments + `2` controls, `GLOBAL_MAX_ABS_DRIFT_E8=0`) exposed why the newly built release binary (`data_local/smoke_real_v11.json`) produced far fewer entries than the stale prior release binary (`data_local/smoke_real_report.json`): on `vip0_rtt50ms`, fills dropped from `14`/`14`/`12` (`S1`/`S2`/`S3`) to `0` (`S1_*`), `2` control-only (`S2_*`), and `6`/`8`/`10` (`S3_10s`/`S3_60s`/`S3_180s`).
    - **Root Cause**: With fixed Hawkes baseline $\mu = \mu_+ + \mu_- = 1.0\text{ s}^{-1}$ and total branching mass $(\alpha_{\text{self},f} + \alpha_{\text{cross},f})/\beta_f + (\alpha_{\text{self},s} + \alpha_{\text{cross},s})/\beta_s = 0.30 + 0.60 = 0.90$ (`src/domain/tim_hawkes.rs`), steady-state endogeneity satisfies $\rho_t = 0.90\lambda / (1.0 + 0.90\lambda)$, saturating at $\rho_t \ge \rho_{\text{crit}} = 0.85$ whenever trade arrival rate reaches $\lambda \ge 6.30\text{ trades/s}$. In turn, `hawkes_allows` at `src/domain/qvi_controller.rs:108-110` blocks all non-reducing entries whenever `input.rho_t >= params.rho_crit_cancel`.
    - **Deferral**: Both `tim_hawkes.rs` and `qvi_controller.rs` remain unchanged in Phase 1.1. Causal online baseline normalization ($\hat{\mu}_t$) combined with scoping the $\rho_{\text{crit}}$ gate is deferred to **Phase 1.2** in a separate session after the Phase 1.1 commit.
+
+---
+
+## 9. Addendum — Phase 1.2 Causal Hawkes Baseline Normalization ($\hat{\mu}_t$) & $\rho_{\text{crit}}$ Gate Scope
+
+Phase 1.2 resolves the stationary-rate $\rho_t$ saturation identified in Section 8 strictly inside `src/domain/tim_hawkes.rs`, `src/domain/qvi_controller.rs`, `tests/`, and `DOCS/` (zero modifications to `scripts/`, `Cargo.toml`, or other `src/` modules).
+
+1. **Causal Exponential Baseline Normalization (`src/domain/tim_hawkes.rs`, `285` lines)**:
+   - Added causal slow event-rate counter `n_base: f64` (`BASELINE_TAU_SEC = 120.0` s) decayed in `advance_time` via $n_{\text{base}}(t_n^-) = n_{\text{base}}(t_{n-1}) e^{-\Delta t / 120.0}$ and incremented (`n_base += 1.0`) exclusively on Bybit trade/liquidation arrivals in `on_bybit_trade`.
+   - In `recompute_derived`, replaced the fixed $\mu = \mu_+ + \mu_-$ denominator with $\mu_{\text{eff}} = \max(\mu_{\text{floor}}, n_{\text{base}} / 120.0)$ where $\mu_{\text{floor}} = \mu_+ + \mu_-$ and $f_+ = \mu_+ / \mu_{\text{floor}}$:
+     $$\lambda_+ = \mu_{\text{eff}} f_+ + R_+, \qquad \lambda_- = \mu_{\text{eff}} (1 - f_+) + R_-, \qquad \rho_t = \operatorname{clamp}\!\left(\frac{R_+ + R_-}{\mu_{\text{eff}} + R_+ + R_-},\, 0,\, 1\right)$$
+   - **Dimensional Regimes**:
+     - *Low-rate regime* ($< 120$ trades in $120\text{ s}$, e.g. $3$ trades in $1\text{ s}$): $n_{\text{base}} / 120 < 1.0 \implies \mu_{\text{eff}} = \mu_{\text{floor}} = 1.0\text{ s}^{-1}$ exact.
+     - *Stationary liquid regime* ($n = 0.90$, $\lambda = 100\text{ trades/s}$ over $360\text{ s}$): $\mu_{\text{eff}} \approx 95.025\text{ s}^{-1}$ and $\rho_{\text{eq}} \approx 0.90 / 1.90 = 0.474$ ($\approx 0.487$ at $360\text{ s}$, $< 0.60$).
+     - *Burst regime*: Frozen-baseline asymptotic critical jump is $\ge 6.30\times$; over a finite $\le 2\text{ s}$ horizon, because $2/3$ of branching mass sits in the $20\text{ s}$ slow kernel ($\beta_s = 0.05\text{ s}^{-1}$), a $10\times$ burst elevates $\rho_t \approx 0.773$ ($0.784$ peak at $4.1\text{ s}$) with $d\rho/dt > 0$, while $\ge 21.2\times$ ($25\times$) crosses $\rho_t \ge 0.85$ and $d\rho/dt > 0$ in $\sim 1.18\text{ s} \le 2\text{ s}$.
+2. **$\rho_{\text{crit}}$ Gate Scope (`src/domain/qvi_controller.rs`, `183` lines)**:
+   - Scoped `hawkes_allows` so inventory-reducing moves always pass, S1 opens (`require_decel_on_open == true`) require $\rho_t < \rho_{\text{crit}} \land d\rho/dt < 0$, and S2/S3 `ImpulsiveTaker` opens (`require_decel_on_open == false`) are not blocked by $\rho_t \ge \rho_{\text{crit}}$, while line `156` keeps `rho_t >= rho_crit_cancel` active to cancel `PassiveQuote` and reject blocked S1 opens (`CancelReason::CriticalHawkesRegime`).
+3. **Adversarial QA & Dual-Clock Phase 1.2 Live Replay (`20261204_0800Z`)**:
+   - Updated controller gate assertions across `tests/qvi_math_and_ledger_tests.rs` (`1117` lines, `7` tests) and `tests/qvi_causality_e2e_tests.rs` (`2410` lines, `8` tests), adding `test_hawkes_causal_baseline_normalization_stationary_vs_burst` (**`15/15` tests PASS**).
+   - Release scan (`.\target\release\vortex-qvi.exe scan-qvi-funding --tapes data_local\smoke_real`) on `20261204_0800Z` (`2,071,829` events, `6` treatments, `2` controls, `0` invalidated, `GLOBAL_MAX_ABS_DRIFT_E8=0`) unlocked S1 (`0` $\to$ `12` fills on `vip0_rtt50ms`), S2 (`2` control-only $\to$ `10–12` fills), and S3 (`6/8/10` $\to$ `12` fills):
+
+| Variant | `vip0_rtt50ms` Mean (bps) | `vip0_rtt50ms` Ctrl (bps) | `vip0_rtt50ms` `fill_count` | `vip0_rtt50ms` Verdict | `diag_zero` Mean (bps) | `diag_zero` Ctrl (bps) | `diag_zero` `fill_count` |
+| :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: |
+| `S1_30s` | `-153.547` | `-12.537` | `12` | `InsufficientData` | `-138.821` | `1.547` | `12` |
+| `S1_90s` | `-116.270` | `-12.537` | `12` | `InsufficientData` | `-113.188` | `1.547` | `12` |
+| `S1_180s` | `-143.765` | `-12.537` | `12` | `InsufficientData` | `-162.040` | `1.547` | `14` |
+| `S2_5s` | `48.961` | `-20.069` | `12` | `InsufficientData` | `46.967` | `-6.314` | `12` |
+| `S2_15s` | `114.354` | `-13.379` | `10` | `InsufficientData` | `115.737` | `0.315` | `12` |
+| `S2_60s` | `7.190` | `-18.130` | `10` | `InsufficientData` | `20.934` | `-4.988` | `12` |
+| `S3_10s` | `7.829` | `0.000` | `12` | `InsufficientData` | `80.085` | `0.121` | `16` |
+| `S3_60s` | `-9.044` | `0.000` | `12` | `InsufficientData` | `64.540` | `-14.968` | `16` |
+| `S3_180s` | `18.389` | `0.000` | `12` | `InsufficientData` | `90.404` | `-12.535` | `16` |

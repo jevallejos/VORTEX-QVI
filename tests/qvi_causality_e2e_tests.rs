@@ -1399,7 +1399,8 @@ fn test_s1_blocks_impulsive_entry_during_supercritical_or_accelerating_hawkes() 
         QviDecision::ImpulsiveTaker { .. }
     ));
 
-    // 2. Supercritical Hawkes (rho_t >= 0.85) blocks S1 entry even if drho_dt < 0
+    // 2. Supercritical Hawkes (rho_t >= 0.85) blocks S1 entry even if drho_dt < 0,
+    // while S2/S3 ImpulsiveTaker (require_decel_on_open == false) passes and PassiveQuote cancels.
     let supercrit = QviMarketInput {
         rho_t: 0.85,
         drho_dt: -0.10,
@@ -1407,6 +1408,23 @@ fn test_s1_blocks_impulsive_entry_during_supercritical_or_accelerating_hawkes() 
     };
     assert_eq!(
         decide_with_hawkes_gate(&params, &supercrit, true),
+        QviDecision::Cancel {
+            reason: CancelReason::CriticalHawkesRegime
+        }
+    );
+    assert!(matches!(
+        decide_with_hawkes_gate(&params, &supercrit, false),
+        QviDecision::ImpulsiveTaker {
+            direction: Direction::Long,
+            ..
+        }
+    ));
+    let supercrit_passive = QviMarketInput {
+        expected_alpha_bps: 1.0,
+        ..supercrit
+    };
+    assert_eq!(
+        decide_with_hawkes_gate(&params, &supercrit_passive, false),
         QviDecision::Cancel {
             reason: CancelReason::CriticalHawkesRegime
         }

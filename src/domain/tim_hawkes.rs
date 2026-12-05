@@ -97,12 +97,15 @@ impl TimHawkesParams {
 }
 
 const RHO_EMA_TAU_SEC: f64 = 0.5;
+/// Slow causal exponential baseline decay time constant (seconds) for `n_base`.
+pub const BASELINE_TAU_SEC: f64 = 120.0;
 
 /// Causal continuous-time state for bivariate Hawkes intensity, TIM, and lead-lag impact.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HawkesTimState {
     pub params: TimHawkesParams,
     pub last_ts_ns: Option<i64>,
+    pub n_base: f64,
     pub r_pos_fast: f64,
     pub r_pos_slow: f64,
     pub r_neg_fast: f64,
@@ -133,6 +136,12 @@ impl HawkesTimState {
         })
     }
 
+    /// Returns the causal effective baseline intensity `mu_eff` in s^-1.
+    pub fn mu_eff(&self) -> f64 {
+        let mu_floor = self.params.mu_pos + self.params.mu_neg;
+        mu_floor.max(self.n_base / BASELINE_TAU_SEC)
+    }
+
     /// Advances state causally to `ts_ns`, decaying intensities and impacts, returning `dt_sec`.
     pub fn advance_time(&mut self, ts_ns: i64) -> Result<f64, QviError> {
         let Some(prev_ns) = self.last_ts_ns else {
@@ -152,6 +161,7 @@ impl HawkesTimState {
         let prev_rho = self.rho_t;
         if dt_sec > 0.0 {
             let p = &self.params;
+            self.n_base *= (-dt_sec / BASELINE_TAU_SEC).exp();
             let (ef, es) = ((-p.beta_fast * dt_sec).exp(), (-p.beta_slow * dt_sec).exp());
             (self.r_pos_fast, self.r_neg_fast) = (self.r_pos_fast * ef, self.r_neg_fast * ef);
             (self.r_pos_slow, self.r_neg_slow) = (self.r_pos_slow * es, self.r_neg_slow * es);
@@ -175,6 +185,7 @@ impl HawkesTimState {
     ) -> Result<(), QviError> {
         check_notional(notional_usd)?;
         self.advance_time(ts_ns)?;
+        self.n_base += 1.0;
         let buy = if matches!(side, Side::Buy) { 1.0 } else { 0.0 };
         self.r_pos_fast += buy;
         self.r_pos_slow += buy;
@@ -238,11 +249,19 @@ impl HawkesTimState {
             + p.alpha_self_slow * self.r_neg_slow
             + p.alpha_cross_fast * self.r_pos_fast
             + p.alpha_cross_slow * self.r_pos_slow;
-        self.lambda_pos = p.mu_pos + self.r_pos;
-        self.lambda_neg = p.mu_neg + self.r_neg;
-        let denom = self.lambda_pos + self.lambda_neg;
+        let mu_floor = p.mu_pos + p.mu_neg;
+        let mu_eff = self.mu_eff();
+        let frac_pos = if mu_floor > 0.0 {
+            p.mu_pos / mu_floor
+        } else {
+            0.5
+        };
+        self.lambda_pos = mu_eff * frac_pos + self.r_pos;
+        self.lambda_neg = mu_eff * (1.0 - frac_pos) + self.r_neg;
+        let r_sum = self.r_pos + self.r_neg;
+        let denom = mu_eff + r_sum;
         self.rho_t = if denom > 0.0 {
-            ((self.lambda_pos - p.mu_pos) + (self.lambda_neg - p.mu_neg)) / denom
+            (r_sum / denom).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -255,7 +274,8 @@ impl HawkesTimState {
         let ok = fin4(s.r_pos_fast, s.r_pos_slow, s.r_neg_fast, s.r_neg_slow)
             && fin4(s.r_pos, s.r_neg, s.lambda_pos, s.lambda_neg)
             && fin4(s.rho_t, s.rho_ema, s.drho_dt, s.i_fast)
-            && fin4(s.i_slow, s.i_trans, s.i_perm_lead, s.e_mech);
+            && fin4(s.i_slow, s.i_trans, s.i_perm_lead, s.e_mech)
+            && s.n_base.is_finite();
         if ok {
             Ok(())
         } else {

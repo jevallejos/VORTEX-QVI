@@ -626,3 +626,20 @@ Live verification on `sniper-tokio` identified three Phase 0 operational edge co
      - **14 days (`3–8` ep/day, `42–112` episodes):** **`0.34 GB – 2.02 GB`** (`>= 5.98 GB` headroom above `3.0 GiB` floor).
      - **30 days (`3–8` ep/day, `90–240` episodes):** **`0.72 GB – 4.32 GB`** (comfortably within `8.0 GiB` usable cap).
      - **30 days heavy (`12` ep/day, `360` episodes @ `18 MB`):** **`~6.48 GB`** (fits inside `8.0 GiB` usable budget with `--min-free-disk-gib 3.0` guard active).
+
+---
+
+## 8. Addendum — Phase 1.1 Dual-Clock Causality Hardening & Phase 1.2 Forensic Deferral
+
+Phase 1.1 closes strictly under **Path 1 (pure Dual-Clock causality)** with zero modifications to `src/domain/tim_hawkes.rs`, `src/domain/qvi_controller.rs`, `Cargo.toml`, or `scripts/`.
+
+1. **Dual-Clock Causality Fix Implemented**:
+   - `src/domain/orderbook_l2.rs` (`269` lines): Added `last_exch_ms: i64` and `L2Book50::last_exch_ms()`, recording the Bybit exchange matching timestamp in `apply_snapshot`, `apply_delta`, and `commit`.
+   - `src/application/wire_exec.rs` (`157` lines): Hardened `WireExecQueue::drain_ready` to require `release_ns <= recv_ns && release_ns <= book_exch_ns` before executing against `L2Book50`, eliminating stale-WebSocket "time-machine" fills under delivery skew; added `exec_exch_ns: i64` to `ExecutedWireFill`.
+   - `src/application/falsifier_qvi.rs` (`347` lines): Added `book_exch_ns(&L2Book50)`; gated Bybit funding settlement on `ev.venue == Venue::Bybit && ev.exch_ms >= m.t_settle_ms` so cross-venue Binance packets cannot prematurely trigger Bybit settlement; gated post-settlement `S1`/`S2` opens (`post_ok`) on `sym.st.5 >= 1 && sym.bh.0.last_exch_ms() >= t_settle_ms`; clamped EOF flat-close submissions to `last_ns.min(bns)` with fail-closed symbol invalidation if residual inventory cannot flatten.
+   - `src/application/sim_types.rs` (`301` lines): Added `exec_exch_ns: i64` to `FillTrace` and `FillTrace::from_exec` for dual-clock fill trace auditability.
+   - **Adversarial Verification (`14/14` tests PASS)**: Added `test_ws_skew_no_time_machine_fill` in `tests/qvi_causality_e2e_tests.rs` (`8` tests) alongside `tests/qvi_math_and_ledger_tests.rs` (`6` tests), verifying `exec_ns >= release_ns && exec_exch_ns >= release_ns` on every fill, blocking fills on delayed pre-settlement Bybit L2 packets arriving after `t_settle`, and confirming Binance post-settlement events cannot trigger Bybit settlement or `S1`/`S2` entries.
+2. **Forensic Finding on Live Episode `20261204_0800Z` (Explicitly Deferred to Phase 1.2)**:
+   - Replaying live capture `20261204_0800Z` (`2,071,829` events, `6` treatments + `2` controls, `GLOBAL_MAX_ABS_DRIFT_E8=0`) exposed why the newly built release binary (`data_local/smoke_real_v11.json`) produced far fewer entries than the stale prior release binary (`data_local/smoke_real_report.json`): on `vip0_rtt50ms`, fills dropped from `14`/`14`/`12` (`S1`/`S2`/`S3`) to `0` (`S1_*`), `2` control-only (`S2_*`), and `6`/`8`/`10` (`S3_10s`/`S3_60s`/`S3_180s`).
+   - **Root Cause**: With fixed Hawkes baseline $\mu = \mu_+ + \mu_- = 1.0\text{ s}^{-1}$ and total branching mass $(\alpha_{\text{self},f} + \alpha_{\text{cross},f})/\beta_f + (\alpha_{\text{self},s} + \alpha_{\text{cross},s})/\beta_s = 0.30 + 0.60 = 0.90$ (`src/domain/tim_hawkes.rs`), steady-state endogeneity satisfies $\rho_t = 0.90\lambda / (1.0 + 0.90\lambda)$, saturating at $\rho_t \ge \rho_{\text{crit}} = 0.85$ whenever trade arrival rate reaches $\lambda \ge 6.30\text{ trades/s}$. In turn, `hawkes_allows` at `src/domain/qvi_controller.rs:108-110` blocks all non-reducing entries whenever `input.rho_t >= params.rho_crit_cancel`.
+   - **Deferral**: Both `tim_hawkes.rs` and `qvi_controller.rs` remain unchanged in Phase 1.1. Causal online baseline normalization ($\hat{\mu}_t$) combined with scoping the $\rho_{\text{crit}}$ gate is deferred to **Phase 1.2** in a separate session after the Phase 1.1 commit.

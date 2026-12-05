@@ -38,12 +38,13 @@ pub struct PendingWireOrder {
     pub reason: OrderReason,
 }
 
-/// Executed fill produced strictly after `release_ns <= exec_ns` against real L2 book depth.
+/// Executed fill produced strictly after `release_ns <= min(recv_ns, book_exch_ns)` against real L2 book depth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutedWireFill {
     pub submit_ns: i64,
     pub release_ns: i64,
     pub exec_ns: i64,
+    pub exec_exch_ns: i64,
     pub reason: OrderReason,
     pub fill: FillRecord,
 }
@@ -100,10 +101,11 @@ impl WireExecQueue {
         Ok(release_ns)
     }
 
-    /// Drains all orders whose `release_ns <= exec_ns` against the current real `L2Book50`.
+    /// Drains all orders whose `release_ns <= recv_ns && release_ns <= book_exch_ns` against the current real `L2Book50`.
     pub fn drain_ready(
         &mut self,
-        exec_ns: i64,
+        recv_ns: i64,
+        book_exch_ns: i64,
         book: &L2Book50,
         ledger: &mut AccountLedger,
         fee_rate_e8: RateE8,
@@ -115,7 +117,7 @@ impl WireExecQueue {
         let mut ready = Vec::new();
         let mut remaining = VecDeque::with_capacity(self.pending.len());
         while let Some(order) = self.pending.pop_front() {
-            if order.release_ns <= exec_ns {
+            if order.release_ns <= recv_ns && order.release_ns <= book_exch_ns {
                 ready.push(order);
             } else {
                 remaining.push_back(order);
@@ -135,7 +137,7 @@ impl WireExecQueue {
                 )));
             }
             let fill = ledger.apply_fill(
-                exec_ns,
+                recv_ns,
                 order.side,
                 sweep.vwap_e8,
                 order.qty_e8,
@@ -144,7 +146,8 @@ impl WireExecQueue {
             executed.push(ExecutedWireFill {
                 submit_ns: order.submit_ns,
                 release_ns: order.release_ns,
-                exec_ns,
+                exec_ns: recv_ns,
+                exec_exch_ns: book_exch_ns,
                 reason: order.reason,
                 fill,
             });

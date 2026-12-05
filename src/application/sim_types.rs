@@ -175,6 +175,7 @@ pub struct FillTrace {
     pub submit_ns: i64,
     pub release_ns: i64,
     pub exec_ns: i64,
+    pub exec_exch_ns: i64,
     pub reason: String,
     #[serde(flatten)]
     pub fill: FillRecord,
@@ -191,6 +192,7 @@ impl FillTrace {
             submit_ns: x.submit_ns,
             release_ns: x.release_ns,
             exec_ns: x.exec_ns,
+            exec_exch_ns: x.exec_exch_ns,
             reason: x.reason.as_str().into(),
             fill: x.fill,
         }

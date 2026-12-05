@@ -27,6 +27,7 @@ pub struct L2Book50 {
     asks: BTreeMap<i128, i128>,
     last_seq: u64,
     last_u: u64,
+    last_exch_ms: i64,
     initialized: bool,
     corrupted: bool,
 }
@@ -49,20 +50,25 @@ impl L2Book50 {
     pub fn is_initialized(&self) -> bool {
         self.initialized
     }
+    pub fn last_exch_ms(&self) -> i64 {
+        self.last_exch_ms
+    }
 
     /// Replaces the entire book with a validated L2 snapshot trimmed to Top-50 levels per side.
     pub fn apply_snapshot(
         &mut self,
         seq: u64,
         u: u64,
+        exch_ms: i64,
         bids: &[[i64; 2]],
         asks: &[[i64; 2]],
     ) -> Result<(), QviError> {
         self.bids.clear();
         self.asks.clear();
+        self.last_exch_ms = 0;
         self.initialized = false;
         self.corrupted = false;
-        self.commit(seq, u, bids, asks, false)
+        self.commit(seq, u, exch_ms, bids, asks, false)
     }
 
     /// Applies an incremental L2 delta, enforcing `u == last_u + 1` and `seq >= last_seq`.
@@ -70,6 +76,7 @@ impl L2Book50 {
         &mut self,
         seq: u64,
         u: u64,
+        exch_ms: i64,
         bids: &[[i64; 2]],
         asks: &[[i64; 2]],
     ) -> Result<(), QviError> {
@@ -95,13 +102,14 @@ impl L2Book50 {
                 self.symbol, self.last_seq
             )));
         }
-        self.commit(seq, u, bids, asks, true)
+        self.commit(seq, u, exch_ms, bids, asks, true)
     }
 
     fn commit(
         &mut self,
         seq: u64,
         u: u64,
+        exch_ms: i64,
         bids: &[[i64; 2]],
         asks: &[[i64; 2]],
         del: bool,
@@ -120,6 +128,7 @@ impl L2Book50 {
         }
         self.last_seq = seq;
         self.last_u = u;
+        self.last_exch_ms = exch_ms;
         self.initialized = true;
         if let (Some((&bid_e8, _)), Some((&ask_e8, _))) =
             (self.bids.iter().next_back(), self.asks.iter().next())

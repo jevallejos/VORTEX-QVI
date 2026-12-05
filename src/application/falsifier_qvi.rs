@@ -34,14 +34,16 @@ pub fn run_episode(dir: &Path, cfg: &SimConfig, cap: bool) -> Result<EpisodeRunO
     if cfg.verify_sha256 {
         verify_tape_sha256(dir, &m)?;
     }
-    let l0 = AccountLedger::new(cfg.initial_cash_e8)?;
-    let base = Slot(l0, WireExecQueue::new(), 0);
+    let base = Slot(
+        AccountLedger::new(cfg.initial_cash_e8)?,
+        WireExecQueue::new(),
+        0,
+    );
     let (mut syms, mut map) = (vec![], HashMap::new());
     for sm in &m.symbols {
         let pb = (sm.predicted_fr_e8 as f64 / BPS_TO_E8 as f64).abs();
-        let g = sm.is_control || pb >= cfg.fr_gate_bps;
         let ok = !sm.l2_corrupted && sm.settled_fr_e8.is_some();
-        if ok && g && (!sm.is_anchor_btc || sm.is_control) {
+        if ok && (sm.is_control || pb >= cfg.fr_gate_bps) && (!sm.is_anchor_btc || sm.is_control) {
             let hw = HawkesTimState::new(cfg.tim_params)?;
             map.insert(sm.symbol.clone(), syms.len());
             syms.push(Sym {
@@ -61,25 +63,28 @@ pub fn run_episode(dir: &Path, cfg: &SimConfig, cap: bool) -> Result<EpisodeRunO
         last_ns = ev.recv_ns;
         if let Some(&i) = map.get(&ev.symbol) {
             let s = &mut syms[i];
-            if s.st.5 < 2 && !(s.st.5 == 0 && ev.recv_ns >= ts0 && !settle(s)?) {
+            let at_settle = s.st.5 == 0 && ev.venue == Venue::Bybit && ev.exch_ms >= m.t_settle_ms;
+            if s.st.5 < 2 && !(at_settle && !settle(s)?) {
                 ctx.step(s, ev)?;
             }
         }
     }
     for s in syms.iter_mut().filter(|s| s.st.5 < 2) {
-        if !(s.st.5 == 0 && last_ns >= ts0 && !settle(s)?) {
-            for i in 0..36 {
-                let sl = &mut s.slots[i];
-                sl.1.clear_pending();
-                let pos = sl.0.pos_e8();
-                if pos.0 != 0 {
-                    let sd = if pos.0 > 0 { Side::Sell } else { Side::Buy };
-                    sl.1.submit(last_ns, 0, sd, pos.abs()?, OrderReason::EofFlat)?;
-                    if !ctx.drain(s, i, last_ns)? {
-                        inv(s);
-                        break;
+        let ex_ns = book_exch_ns(&s.bh.0)?;
+        for i in 0..36 {
+            let sl = &mut s.slots[i];
+            sl.1.clear_pending();
+            let pos = sl.0.pos_e8();
+            if pos.0 != 0 {
+                let sd = if pos.0 > 0 { Side::Sell } else { Side::Buy };
+                if let Some(bns) = ex_ns {
+                    sl.1.submit(last_ns.min(bns), 0, sd, pos.abs()?, OrderReason::EofFlat)?;
+                    if ctx.drain(s, i, last_ns)? && s.slots[i].0.pos_e8().0 == 0 {
+                        continue;
                     }
                 }
+                inv(s);
+                break;
             }
         }
     }
@@ -116,6 +121,16 @@ fn settle(sym: &mut Sym) -> Result<bool, QviError> {
     Ok(true)
 }
 
+fn book_exch_ns(b: &L2Book50) -> Result<Option<i64>, QviError> {
+    let ms = b.last_exch_ms();
+    if ms <= 0 {
+        return Ok(None);
+    }
+    Ok(Some(
+        i64::checked_mul(ms, 1_000_000).ok_or(QviError::ArithmeticOverflow)?,
+    ))
+}
+
 fn inv(sym: &mut Sym) {
     sym.st.5 = 2;
     sym.slots.iter_mut().for_each(|s| s.1.clear_pending());
@@ -129,9 +144,11 @@ impl Ctx<'_> {
             && ts <= self.0.saturating_add(180_000_000_000);
         let u = |p: i64, q: i64| (p as f64 * q as f64) / 1e16;
         let ok = match ev.body {
-            L2Snapshot { seq, u, bids, asks } => b.apply_snapshot(seq, u, &bids, &asks).is_ok(),
+            L2Snapshot { seq, u, bids, asks } => {
+                b.apply_snapshot(seq, u, ev.exch_ms, &bids, &asks).is_ok()
+            }
             L2Delta { seq, u, bids, asks } if b.is_initialized() || crit || ts >= self.0 => {
-                b.apply_delta(seq, u, &bids, &asks).is_ok()
+                b.apply_delta(seq, u, ev.exch_ms, &bids, &asks).is_ok()
             }
             Trade {
                 price_e8: p,
@@ -199,8 +216,12 @@ impl Ctx<'_> {
     }
 
     fn drain(&mut self, sym: &mut Sym, i: usize, ts: i64) -> Result<bool, QviError> {
+        let Some(ex_ns) = book_exch_ns(&sym.bh.0)? else {
+            return Ok(true);
+        };
         let (s, p, v) = (&mut sym.slots[i], PROFS[i / 9], VARS[i % 9]);
-        match s.1.drain_ready(ts, &sym.bh.0, &mut s.0, p.taker_fee_e8) {
+        let (q, l) = (&mut s.1, &mut s.0);
+        match q.drain_ready(ts, ex_ns, &sym.bh.0, l, p.taker_fee_e8) {
             Ok(exs) => {
                 if self.2 {
                     let meta = (sym.m.symbol.as_str(), sym.m.is_control);
@@ -220,9 +241,8 @@ impl Ctx<'_> {
 
     fn eval(&mut self, sym: &mut Sym, i: usize, tk: Tk) -> Result<bool, QviError> {
         let ((ts, mid, spr, eq), prof, var) = (tk, PROFS[i / 9], VARS[i % 9]);
-        let fr_s = (sym.st.5 == 1)
-            .then(|| sym.m.settled_fr_e8.map(RateE8::from_e8_i64))
-            .flatten();
+        let fr = sym.m.settled_fr_e8.map(RateE8::from_e8_i64);
+        let fr_s = if sym.st.5 == 1 { fr } else { None };
         let (alpha, req_dir, st, end, s3) =
             var.eval_ctx(self.0, sym.bh.1.e_mech, sym.bh.1.i_trans, sym.st.1, fr_s);
         let sl = &mut sym.slots[i];
@@ -233,14 +253,12 @@ impl Ctx<'_> {
             sl.1.submit(ts, prof.rtt_ms, rev, pos.abs()?, OrderReason::Exit)?;
             return Ok(prof.rtt_ms != 0 || self.drain(sym, i, ts)?);
         }
-        let s0 = req_dir.map_or(
-            if alpha >= 0.0 { Side::Buy } else { Side::Sell },
-            Direction::entry_side,
-        );
+        let post_ok = sym.st.5 >= 1 && sym.bh.0.last_exch_ms() >= self.0 / 1_000_000;
+        let open_ok = if s3 { sym.st.5 == 0 } else { post_ok };
         let (sd, qt, act, rsn) = if pos.0 != 0 {
             (rev, pos.abs()?, "exit", OrderReason::Exit)
-        } else if ts >= st && ts < end && (!s3 || sym.st.5 != 1) && req_dir.is_some() {
-            (s0, eq, "entry", OrderReason::Entry)
+        } else if let Some(rd) = req_dir.filter(|_| ts >= st && ts < end && open_ok) {
+            (rd.entry_side(), eq, "entry", OrderReason::Entry)
         } else {
             return Ok(true);
         };

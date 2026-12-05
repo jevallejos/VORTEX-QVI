@@ -720,6 +720,13 @@ fn test_causal_wire_latency_50ms_and_250ms() {
             ft.exec_ns,
             ft.release_ns
         );
+        assert!(
+            ft.exec_exch_ns >= ft.release_ns,
+            "dual-clock violation on {:?}: exec_exch_ns={} < release_ns={}",
+            ft.profile_id,
+            ft.exec_exch_ns,
+            ft.release_ns
+        );
         let expected_rtt = profile_rtt(ft.profile_id);
         assert_eq!(
             ft.release_ns,
@@ -2070,4 +2077,316 @@ assert rec_skew.max_clock_skew_ms >= 40, f"expected realtime l2 skew >= 40ms, go
     let ep5_val: serde_json::Value =
         serde_json::from_slice(&ep5_out.stdout).expect("parse ep5 json");
     assert_eq!(ep5_val["episodes"][0]["warnings"], serde_json::json!([]));
+}
+
+#[test]
+fn test_ws_skew_no_time_machine_fill() {
+    let tmp = TempDirGuard::new("ws_skew_dual_clock");
+    let t_settle_ms: i64 = 1_796_371_200_000;
+    let ts0 = t_settle_ms * 1_000_000;
+    let ev_dc =
+        |recv_dt_ms: i64, exch_dt_ms: i64, venue: Venue, symbol: &str, body: TapePayload| {
+            TapeEvent {
+                v: 1,
+                recv_ns: ts0 + recv_dt_ms * 1_000_000,
+                exch_ms: t_settle_ms + exch_dt_ms,
+                venue,
+                symbol: symbol.to_owned(),
+                body,
+            }
+        };
+
+    let p98 = 98 * SCALE_E8 as i64;
+    let p98_02 = 9_802_000_000_i64;
+    let p99_98 = 9_998_000_000_i64;
+    let p100 = 100 * SCALE_E8 as i64;
+    let qty = 1_000 * SCALE_E8 as i64;
+    let mut events = Vec::new();
+
+    for (idx, sym) in ["SKEWUSDT", "DELAYSETUSDT"].iter().enumerate() {
+        let dt = idx as i64;
+        events.push(ev_dc(
+            -30_000 + dt,
+            -30_000 + dt,
+            Venue::Bybit,
+            sym,
+            TapePayload::Ticker {
+                mark_price_e8: Some(p100),
+                index_price_e8: Some(p100),
+                funding_rate_e8: Some(-2_000_000),
+                next_funding_time_ms: Some(t_settle_ms),
+                open_interest_e8: Some(qty),
+            },
+        ));
+        events.push(ev_dc(
+            -20_000 + dt,
+            -20_000 + dt,
+            Venue::Bybit,
+            sym,
+            TapePayload::L2Snapshot {
+                seq: 1,
+                u: 1,
+                bids: vec![[p99_98, qty]],
+                asks: vec![[p100, qty]],
+            },
+        ));
+        events.push(ev_dc(
+            -15_000 + dt,
+            -15_000 + dt,
+            Venue::Bybit,
+            sym,
+            TapePayload::L2Delta {
+                seq: 2,
+                u: 2,
+                bids: vec![[p99_98, qty + 1]],
+                asks: vec![],
+            },
+        ));
+        events.push(ev_dc(
+            -5_000 + dt,
+            -5_000 + dt,
+            Venue::Bybit,
+            sym,
+            TapePayload::L2Delta {
+                seq: 3,
+                u: 3,
+                bids: vec![[p99_98, qty + 2]],
+                asks: vec![],
+            },
+        ));
+        events.push(ev_dc(
+            -2_000 + dt,
+            -2_000 + dt,
+            Venue::Bybit,
+            sym,
+            TapePayload::L2Delta {
+                seq: 4,
+                u: 4,
+                bids: vec![[p99_98, qty + 3]],
+                asks: vec![],
+            },
+        ));
+    }
+
+    // SKEWUSDT: settled by Bybit trade at exch_dt = +1ms, then delayed WS L2 books arrive.
+    events.push(ev_dc(
+        5,
+        1,
+        Venue::Bybit,
+        "SKEWUSDT",
+        TapePayload::Trade {
+            price_e8: p100,
+            qty_e8: 100 * SCALE_E8 as i64,
+            side: Side::Buy,
+            trade_id: "skew-settle".to_owned(),
+        },
+    ));
+    events.push(ev_dc(
+        10,
+        -10,
+        Venue::Bybit,
+        "SKEWUSDT",
+        TapePayload::L2Delta {
+            seq: 5,
+            u: 5,
+            bids: vec![[p99_98, qty + 4]],
+            asks: vec![],
+        },
+    ));
+    events.push(ev_dc(
+        80,
+        -5,
+        Venue::Bybit,
+        "SKEWUSDT",
+        TapePayload::L2Delta {
+            seq: 6,
+            u: 6,
+            bids: vec![[p99_98, qty + 5]],
+            asks: vec![],
+        },
+    ));
+    events.push(ev_dc(
+        900,
+        100,
+        Venue::Bybit,
+        "SKEWUSDT",
+        TapePayload::L2Delta {
+            seq: 7,
+            u: 7,
+            bids: vec![[p99_98, 0], [p98, qty]],
+            asks: vec![[p100, 0], [p98_02, qty]],
+        },
+    ));
+    events.push(ev_dc(
+        1_100,
+        300,
+        Venue::Bybit,
+        "SKEWUSDT",
+        TapePayload::L2Delta {
+            seq: 8,
+            u: 8,
+            bids: vec![[p98, qty + 1]],
+            asks: vec![],
+        },
+    ));
+
+    // DELAYSETUSDT: Binance post-settle event must NOT trigger Bybit settlement or S1/S2 entry.
+    events.push(ev_dc(
+        5,
+        5,
+        Venue::Binance,
+        "DELAYSETUSDT",
+        TapePayload::BinanceAggTrade {
+            price_e8: p100,
+            qty_e8: 100 * SCALE_E8 as i64,
+            side: Side::Buy,
+            agg_id: 5001,
+        },
+    ));
+    events.push(ev_dc(
+        20,
+        -20,
+        Venue::Bybit,
+        "DELAYSETUSDT",
+        TapePayload::Trade {
+            price_e8: p100,
+            qty_e8: 10_000 * SCALE_E8 as i64,
+            side: Side::Sell,
+            trade_id: "delay-pre-trade".to_owned(),
+        },
+    ));
+    events.push(ev_dc(
+        80,
+        -5,
+        Venue::Bybit,
+        "DELAYSETUSDT",
+        TapePayload::L2Delta {
+            seq: 5,
+            u: 5,
+            bids: vec![[p99_98, qty + 4]],
+            asks: vec![],
+        },
+    ));
+    events.push(ev_dc(
+        900,
+        100,
+        Venue::Bybit,
+        "DELAYSETUSDT",
+        TapePayload::L2Delta {
+            seq: 6,
+            u: 6,
+            bids: vec![[p99_98, 0], [p98, qty]],
+            asks: vec![[p100, 0], [p98_02, qty]],
+        },
+    ));
+    events.push(ev_dc(
+        1_250,
+        1_200,
+        Venue::Bybit,
+        "DELAYSETUSDT",
+        TapePayload::L2Delta {
+            seq: 7,
+            u: 7,
+            bids: vec![[p98, qty + 1]],
+            asks: vec![],
+        },
+    ));
+
+    let ep_dir = tmp.path.join("ep_ws_skew");
+    write_episode_dir(
+        &ep_dir,
+        "ep_ws_skew",
+        "2026-12-04T08:00:00Z",
+        t_settle_ms,
+        events,
+        vec![
+            sym_meta("SKEWUSDT", 1, -200_000, p100, false, false, false),
+            sym_meta("DELAYSETUSDT", 1, -200_000, p100, false, false, true),
+        ],
+        false,
+    );
+
+    let (rep, decs, fills) = run_episode(&ep_dir, &SimConfig::default(), true).expect("run ep");
+    assert_eq!(rep.max_abs_drift_e8, 0);
+    assert_eq!(rep.valid_treatment_symbols, 2);
+
+    for ft in &fills {
+        assert!(
+            ft.exec_ns >= ft.release_ns && ft.exec_exch_ns >= ft.release_ns,
+            "dual-clock invariant violated on {} {:?} {}: exec_ns={} exec_exch_ns={} release_ns={}",
+            ft.symbol,
+            ft.profile_id,
+            ft.variant_id,
+            ft.exec_ns,
+            ft.exec_exch_ns,
+            ft.release_ns
+        );
+    }
+
+    for s3_id in ["S3_10s", "S3_60s", "S3_180s"] {
+        let f50 = fills
+            .iter()
+            .find(|f| {
+                f.symbol == "SKEWUSDT"
+                    && f.profile_id == ExecutionProfileId::Vip0Rtt50ms
+                    && f.variant_id == s3_id
+                    && f.reason == "exit"
+            })
+            .expect("SKEWUSDT vip0_rtt50ms exit");
+        assert_eq!(f50.submit_ns, ts0 + 10_000_000);
+        assert_eq!(f50.release_ns, ts0 + 60_000_000);
+        assert_eq!(f50.exec_ns, ts0 + 900_000_000);
+        assert_eq!(f50.exec_exch_ns, ts0 + 100_000_000);
+        assert_eq!(f50.fill.price_e8.0, i128::from(p98));
+
+        for pid in [ExecutionProfileId::DiagZero, ExecutionProfileId::Vip0Rtt5ms] {
+            let f = fills
+                .iter()
+                .find(|f| {
+                    f.symbol == "SKEWUSDT"
+                        && f.profile_id == pid
+                        && f.variant_id == s3_id
+                        && f.reason == "exit"
+                })
+                .expect("SKEWUSDT fast exit");
+            assert_eq!(f.exec_ns, ts0 + 900_000_000);
+            assert_eq!(f.exec_exch_ns, ts0 + 100_000_000);
+            assert_eq!(f.fill.price_e8.0, i128::from(p98));
+        }
+
+        let f250 = fills
+            .iter()
+            .find(|f| {
+                f.symbol == "SKEWUSDT"
+                    && f.profile_id == ExecutionProfileId::Vip0Rtt250ms
+                    && f.variant_id == s3_id
+                    && f.reason == "exit"
+            })
+            .expect("SKEWUSDT vip0_rtt250ms exit");
+        assert_eq!(f250.exec_ns, ts0 + 1_100_000_000);
+        assert_eq!(f250.exec_exch_ns, ts0 + 300_000_000);
+        assert_eq!(f250.fill.price_e8.0, i128::from(p98));
+
+        let fd50 = fills
+            .iter()
+            .find(|f| {
+                f.symbol == "DELAYSETUSDT"
+                    && f.profile_id == ExecutionProfileId::Vip0Rtt50ms
+                    && f.variant_id == s3_id
+                    && f.reason == "exit"
+            })
+            .expect("DELAYSETUSDT vip0_rtt50ms exit");
+        assert_eq!(fd50.submit_ns, ts0 + 900_000_000);
+        assert_eq!(fd50.exec_ns, ts0 + 1_250_000_000);
+        assert_eq!(fd50.exec_exch_ns, ts0 + 1_200_000_000);
+        assert_eq!(fd50.fill.price_e8.0, i128::from(p98));
+    }
+
+    assert!(
+        !decs.iter().any(|d| d.symbol == "DELAYSETUSDT"
+            && (d.variant_id.starts_with("S1_") || d.variant_id.starts_with("S2_"))
+            && d.action == "entry"
+            && d.ts_ns <= ts0 + 80_000_000),
+        "S1/S2 must not open before Bybit settlement reaches exch_ms >= t_settle_ms"
+    );
 }

@@ -281,7 +281,9 @@ fn test_l2_5level_vwap_crossed_and_exhaustion() {
         [103 * 100_000_000_i64, 400_000_000_i64],
         [104 * 100_000_000_i64, 500_000_000_i64],
     ];
-    book.apply_snapshot(1, 10, &bids, &asks).expect("snapshot");
+    book.apply_snapshot(1, 10, 1_000, &bids, &asks)
+        .expect("snapshot");
+    assert_eq!(book.last_exch_ms(), 1_000);
     assert!(!book.is_corrupted());
     assert!(book.is_initialized());
 
@@ -355,7 +357,7 @@ fn test_l2_5level_vwap_crossed_and_exhaustion() {
 
     // Crossed delta: best_bid == best_ask ($100.00 >= $100.00) must fail closed & corrupt book
     let err_delta = book
-        .apply_delta(2, 11, &[[100 * 100_000_000_i64, 50_000_000]], &[])
+        .apply_delta(2, 11, 1_001, &[[100 * 100_000_000_i64, 50_000_000]], &[])
         .expect_err("crossed delta");
     assert!(matches!(
         err_delta,
@@ -370,7 +372,7 @@ fn test_l2_5level_vwap_crossed_and_exhaustion() {
     assert!(book.best_ask().is_none());
     assert!(book.mid_f64().is_none());
     assert!(matches!(
-        book.apply_delta(3, 12, &[], &[]),
+        book.apply_delta(3, 12, 1_002, &[], &[]),
         Err(QviError::CorruptedBook(_))
     ));
     assert!(matches!(
@@ -384,6 +386,7 @@ fn test_l2_5level_vwap_crossed_and_exhaustion() {
         .apply_snapshot(
             1,
             1,
+            1_000,
             &[[101 * 100_000_000_i64, 100_000_000]],
             &[[100 * 100_000_000_i64, 100_000_000]],
         )
